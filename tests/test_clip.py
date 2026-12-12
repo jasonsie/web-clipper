@@ -11,6 +11,7 @@ import io
 import importlib.util
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -33,6 +34,7 @@ sys.modules[SPEC.name] = clip  # @dataclass looks its module up here
 SPEC.loader.exec_module(clip)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample.html"
+WIDGET_FIXTURE = Path(__file__).parent / "fixtures" / "widget.md"
 CLI = Path(os.environ.get("OBSIDIAN_CLIPPER_CLI") or clip.DEFAULT_CLI)
 
 # The --json summary keys other plugins read (zkfy reads note, assets, warnings).
@@ -44,6 +46,8 @@ ASSET_KEYS = {"saved", "failed", "graphs", "svg_blocks"}
 ADOPT_KEYS = {"note", "adopted_from", "assets_dir", "assets", "dry_run", "warnings"}
 RELEASE_KEYS = {"note", "adopted_to", "released", "warnings"}
 UNADOPT_KEYS = {"note", "removed", "warnings"}
+# zkfy's clip-to-zk reads these from --widgets.
+WIDGETS_KEYS = {"note", "via", "widgets", "blocks", "changed", "dry_run", "warnings"}
 
 
 def png_bytes(width=64, height=64, rgb=(200, 50, 50)):
@@ -503,6 +507,35 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(summary["assets"]["saved"], 1)
             self.assertIn("![[clip-01-inline.png|Dot]]", note.read_text())
 
+    def test_widgets_dry_run_json_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "Lesson.md"
+            text = f"# Lesson\n\n{WidgetScanTest.AFTER}\n\nProse.\n"
+            note.write_text(text)
+            proc = subprocess.run([str(BIN), "--widgets", str(note), "--dry-run", "--json"], capture_output=True,
+                                  text=True, cwd=tmp, timeout=60)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(set(summary), WIDGETS_KEYS)
+            self.assertEqual(summary["widgets"], {"found": 1, "rendered": 0, "failed": 0})
+            self.assertEqual(summary["blocks"], [{"id": "after", "line": 3, "status": "found",
+                                                  "chars": len(WidgetScanTest.AFTER)}])
+            self.assertEqual((summary["note"], summary["via"], summary["changed"], summary["dry_run"]),
+                             (str(note.resolve()), "widgets", False, True))
+            self.assertEqual(note.read_text(), text)
+            # A note without a scripted block is done at once, browser or not.
+            plain = Path(tmp) / "Plain.md"
+            plain.write_text("# Nothing scripted\n\n<div>static</div>\n")
+            proc = subprocess.run([str(BIN), "--widgets", str(plain), "--json"], capture_output=True, text=True,
+                                  cwd=tmp, timeout=60)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual((summary["widgets"]["found"], summary["blocks"], summary["changed"]), (0, [], False))
+            missing = subprocess.run([str(BIN), "--widgets", "nope.md"], capture_output=True, text=True, cwd=tmp,
+                                     timeout=30)
+            self.assertEqual(missing.returncode, clip.EXIT_USAGE, missing.stderr)
+            self.assertIn("note not found", missing.stderr)
+
 
 class PackagingTest(unittest.TestCase):
     """The names and the version zkfy's dependency entry resolves against."""
@@ -608,6 +641,75 @@ class EndToEndPlaywrightTest(unittest.TestCase):
             self.assertIn("![[old-clip-01-img1.png|First]]", text)
             self.assertIn("![[old-clip-02-img2.png|Second]]", text)
             self.assertTrue((vault / "raw/assets/old-clip/old-clip-01-img1.png").is_file())
+
+
+@unittest.skipUnless(playwright_ok(), "needs Playwright")
+class EndToEndWidgetsTest(unittest.TestCase):
+    def render(self, tmp, name="Lesson.md", text=None):
+        note = Path(tmp) / name
+        note.write_text(text if text is not None else WIDGET_FIXTURE.read_text())
+        proc = run_clip("--widgets", str(note), "--json", cwd=tmp)
+        return note, proc, (json.loads(proc.stdout) if proc.stdout.strip() else {})
+
+    def test_a_scripted_block_becomes_its_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            note, proc, summary = self.render(tmp)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            self.assertEqual(set(summary), WIDGETS_KEYS)
+            self.assertEqual(summary["widgets"], {"found": 1, "rendered": 1, "failed": 0})
+            self.assertEqual((summary["changed"], summary["dry_run"]), (True, False))
+            out = note.read_text()
+            head = "# Widget fixture\n\nProse before the widget.\n\n"
+            opening = ('<div data-clip-widget="fixture-widget" inert '
+                       'style="all:initial;display:block;color:#000;pointer-events:none">\n')
+            tail = "\n</div>\n\nProse after the widget.\n"
+            self.assertTrue(out.startswith(head + opening), out[:200])
+            self.assertTrue(out.endswith(tail), out[-200:])
+            snapshot = out[len(head):-len("\n\nProse after the widget.\n")]
+            self.assertEqual(summary["blocks"], [{"id": "fixture-widget", "line": 5, "status": "rendered",
+                                                  "chars": len(snapshot)}])
+            self.assertTrue(all(line.strip(" \t") for line in snapshot.split("\n")))   # one HTML block
+            for gone in ("<script", "<style", "onclick", "fwClicked", "<canvas", "<input"):
+                self.assertNotIn(gone, snapshot)
+            # The clock starts paused at 2026-01-01T00:00:00Z and is run for one second.
+            self.assertIn('<div id="fw-ticks" style="all:revert;">ticks: 10</div>', snapshot)
+            self.assertIn('<div id="fw-year" style="all:revert;">year: 2026</div>', snapshot)
+            self.assertIn('<pre id="fw-pre" style="all:revert;">first\n&#10;third &#91;[not a link]]</pre>', snapshot)
+            # A style rule's declarations move onto the elements it matches; a :hover rule is dropped.
+            pill = re.search(r'<p class="pill" style="all:revert;([^"]*)">styled by a rule</p>', snapshot)
+            self.assertIsNotNone(pill, snapshot)
+            self.assertIn("background-color: rgb(52, 168, 83)", pill.group(1))
+            self.assertIn("color: rgb(255, 255, 255)", pill.group(1))
+            self.assertNotIn("red", pill.group(1))
+            self.assertEqual(summary["warnings"],
+                             ["fixture-widget: 1 style rule not kept (hover, animation or another screen size)"])
+            self.assertIn("width: 50%", pill.group(1))   # the computed value, not the pixels it resolved to
+            # Every element first drops the host page's rules, then states its own.
+            self.assertIn('<h3 style="all:revert;margin: 0 0 8px 0;">Fixture Widget</h3>', snapshot)
+            self.assertIn('<button id="fw-button" style="all:revert;">Run</button>', snapshot)
+            # A range input is drawn as elements: Obsidian restyles the native control.
+            slider = re.search(r'<span id="fw-range" data-clip-control="range"[^>]*>', snapshot)
+            self.assertIsNotNone(slider, snapshot)
+            self.assertIn('data-min="0" data-max="200" data-value="50"', slider.group(0))
+            tracks = re.findall(r"linear-gradient\(to right, (rgb\([^)]*\)) [^,]*, (rgb\([^)]*\)) 0\)", snapshot)
+            # Fill in the accent colour; the track is dark where the accent is too pale for a light one.
+            self.assertEqual(tracks, [("rgb(66, 133, 244)", "rgb(239, 239, 239)"),
+                                      ("rgb(251, 188, 4)", "rgb(59, 59, 59)")])
+            # A canvas keeps its pixels as a data: image.
+            canvas = re.search(r'<img id="fw-canvas"[^>]*src="data:image/png;base64,([A-Za-z0-9+/=]+)"', snapshot)
+            self.assertIsNotNone(canvas, snapshot[:400])
+            png = base64.b64decode(canvas.group(1))
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            # The picture's own size is the canvas's, so CSS scales it as it scaled the canvas.
+            self.assertEqual(struct.unpack(">II", png[16:24]), (40, 20))
+            self.assertNotRegex(canvas.group(0), r'\s(width|height)="')
+            # Same source, same bytes; and a rendered note has nothing left to render.
+            twin, proc2, _ = self.render(tmp, "Twin.md")
+            self.assertEqual(proc2.returncode, clip.EXIT_OK, proc2.stderr)
+            self.assertEqual(twin.read_text(), out)
+            again = run_clip("--widgets", str(note), "--json", cwd=tmp)
+            self.assertEqual(json.loads(again.stdout)["widgets"]["found"], 0)
+            self.assertEqual(note.read_text(), out)
 
 
 if __name__ == "__main__":

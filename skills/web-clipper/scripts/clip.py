@@ -818,7 +818,10 @@ def report(summary: dict, as_json: bool, warnings: list) -> None:
     assets = summary.get("assets") or {}
     log(f"note:   {summary['note']}")
     if summary.get("via"):
-        log(f"via:    {summary['via']}  url: {summary.get('url', '')}")
+        log(f"via:    {summary['via']}" + (f"  url: {summary['url']}" if summary.get("url") else ""))
+    for block in summary.get("blocks") or []:
+        log(f"widget: {block['id']} (line {block['line']}): {block['status']}"
+            + (f" — {block['error']}" if block.get("error") else ""))
     if "renamed" in assets:
         log(f"assets: {assets['renamed']} renamed, {assets['embeds']} links rewritten -> {summary.get('assets_dir')}")
     elif assets:
@@ -928,6 +931,128 @@ def cmd_localize(args: argparse.Namespace, cfg: dict, warnings: list) -> int:
                "assets_dir": str(store.directory), "changed": new_md != md, "warnings": warnings}
     report(summary, args.json, warnings)
     return EXIT_ASSETS if stats.get("failed") else EXIT_OK
+
+
+# ----------------------------------------------------------------------------- widgets
+#
+# A scripted block shows nothing where scripts do not run (Obsidian strips them). --widgets runs each
+# block once in an offline browser and puts the static HTML it leaves, its snapshot, in the block's place.
+
+WIDGET_URL = "https://widget.invalid/"
+WIDGET_VIEWPORT = {"width": 840, "height": 900}
+# Same source, same snapshot: the page's clock starts paused here and is run for exactly the settle
+# time, Math.random is seeded, and CSS transitions and animations are off.
+WIDGET_CLOCK = "2026-01-01T00:00:00Z"
+WIDGET_SETTLE_MS = 1000
+WIDGET_FREEZE_CSS = "*,*::before,*::after{transition:none!important;animation:none!important}"
+SEEDED_RANDOM_JS = """(() => {
+  let state = 0x2F6E2B1;
+  Math.random = () => {
+    state = (state + 0x6D2B79F5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+})()"""
+
+
+def _offline_route(document: str, problems: list):
+    """A route handler that serves `document` at WIDGET_URL and refuses everything else."""
+    # One parameter only: Playwright passes (route, request) to a handler that accepts two.
+    def handle(route) -> None:
+        url = route.request.url
+        if url == WIDGET_URL:
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=document)
+        else:
+            # The block is third-party code: it gets no network, and one that asks is not rendered.
+            problems.append(f"network request blocked: {url[:140]}")
+            route.abort()
+    return handle
+
+
+def render_blocks(sources: list) -> list:
+    """Run each scripted block alone in an offline page; one {"html"} or {"error"} per block, in order."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise ClipError("python playwright is not installed: pip install playwright && playwright install chromium",
+                        EXIT_USAGE) from exc
+    js = INPAGE_JS.read_text(encoding="utf-8")
+    results = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            for source in sources:
+                document = ('<!doctype html><html><head><meta charset="utf-8">'
+                            f'<style id="clip-freeze">{WIDGET_FREEZE_CSS}</style></head>'
+                            f'<body style="margin:0">\n{source}\n</body></html>')
+                problems: list = []
+                context = browser.new_context(viewport=WIDGET_VIEWPORT, locale="en-US", timezone_id="UTC")
+                try:
+                    page = context.new_page()
+                    page.route("**/*", _offline_route(document, problems))
+                    page.on("pageerror", lambda error, problems=problems: problems.append(f"script error: {error}"))
+                    page.add_init_script(SEEDED_RANDOM_JS)
+                    page.clock.install(time=WIDGET_CLOCK)
+                    page.clock.pause_at(WIDGET_CLOCK)
+                    page.goto(WIDGET_URL, wait_until="load", timeout=15000)
+                    page.clock.run_for(WIDGET_SETTLE_MS)
+                    snapshot = page.evaluate(js, {"phase": "snapshot"}) or {}
+                    if snapshot.get("error"):
+                        problems.append(snapshot["error"])
+                    elif not (snapshot.get("html") or "").strip():
+                        problems.append("the block rendered no element")
+                    results.append({"error": "; ".join(problems)} if problems
+                                   else {"html": snapshot["html"], "stats": snapshot.get("stats") or {}})
+                except Exception as exc:  # noqa: BLE001 - a timeout or crash fails this block, not the run
+                    results.append({"error": "; ".join([*problems, str(exc).splitlines()[0][:200]])})
+                finally:
+                    context.close()
+        finally:
+            browser.close()
+    return results
+
+
+def cmd_widgets(args: argparse.Namespace, cfg: dict, warnings: list) -> int:
+    del cfg
+    note_path = Path(args.widgets).expanduser().resolve()
+    if not note_path.is_file():
+        raise ClipError(f"note not found: {note_path}", EXIT_USAGE)
+    md = note_path.read_text(encoding="utf-8")
+    blocks = scripted_blocks(md)
+    results = [{"id": block.id, "line": block.line, "status": "found", "chars": block.end - block.start}
+               for block in blocks]
+    new_md = md
+    if blocks and not args.dry_run:
+        sealed = []
+        for block, result, rendered in zip(blocks, results, render_blocks([md[b.start:b.end] for b in blocks])):
+            if "error" in rendered:
+                result.update(status="failed", error=rendered["error"])
+                continue
+            sealed.append((block, seal_snapshot(rendered["html"], block.id)))
+            result.update(status="rendered", chars=len(sealed[-1][1]))
+            stats = rendered["stats"]
+            if stats.get("rules_dropped"):
+                count = stats["rules_dropped"]
+                warnings.append(f"{block.id}: {count} style rule{'s' if count != 1 else ''} not kept "
+                                "(hover, animation or another screen size)")
+            if stats.get("unprotected"):
+                count = stats["unprotected"]
+                warnings.append(f"{block.id}: {count} element{'s' if count != 1 else ''} styled by HTML attributes "
+                                "can take the host page's theme")
+        # All or nothing: a note with one block rendered and another still scripted is a broken capture.
+        if len(sealed) == len(blocks):
+            for block, snapshot in reversed(sealed):
+                new_md = new_md[:block.start] + snapshot + new_md[block.end:]
+            note_path.write_text(new_md, encoding="utf-8")
+        else:
+            warnings.append(f"{len(blocks) - len(sealed)} of {len(blocks)} blocks failed; the file was not changed")
+    counts = {"found": len(blocks), "rendered": sum(r["status"] == "rendered" for r in results),
+              "failed": sum(r["status"] == "failed" for r in results)}
+    summary = {"note": str(note_path), "via": "widgets", "widgets": counts, "blocks": results,
+               "changed": new_md != md, "dry_run": bool(args.dry_run), "warnings": warnings}
+    report(summary, args.json, warnings)
+    return EXIT_CONVERT if counts["failed"] else EXIT_OK
 
 
 # ----------------------------------------------------------------------------- adopt / release / unadopt
@@ -1157,7 +1282,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--adopt", metavar="NOTE", help="copy a raw clip to --to, its images renamed after the note")
     parser.add_argument("--to", metavar="DEST.md", help="destination note for --adopt (its folder must exist)")
     parser.add_argument("--stem", help="image name prefix for --adopt (default: the destination's stem)")
-    parser.add_argument("--dry-run", action="store_true", help="with --adopt: report the plan, write nothing")
+    parser.add_argument("--widgets", metavar="NOTE",
+                        help="replace each scripted HTML block of a Markdown file with its static snapshot")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --adopt: report the plan, write nothing; with --widgets: list the blocks only")
     parser.add_argument("--release", metavar="NOTE", help="delete an adopted raw clip and its old image folder")
     parser.add_argument("--unadopt", metavar="NOTE", help="delete an adoption's copy, keeping the raw clip")
     parser.add_argument("--timeout", type=int, default=60, help="navigation timeout in seconds (default 60)")
@@ -1182,6 +1310,8 @@ def main(argv: Optional[list] = None) -> int:
             return cmd_unadopt(args, cfg, warnings)
         if args.localize:
             return cmd_localize(args, cfg, warnings)
+        if args.widgets:
+            return cmd_widgets(args, cfg, warnings)
         return cmd_clip(args, cfg, warnings)
     except ClipError as exc:
         log(f"error: {exc}")

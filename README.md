@@ -117,6 +117,8 @@ in Python in the author's dotfiles (`jasonsie/ai-dotfiles#28`), and moved here i
 with that history.
 
 - **2.2.1**: native Antigravity manifest; per-CLI support table.
+- **2.3.0**: `--widgets` replaces a Markdown file's scripted HTML blocks with static snapshots
+  that Obsidian can show.
 
 ## License
 

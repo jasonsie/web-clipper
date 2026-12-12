@@ -192,6 +192,35 @@ class MarkdownScanTest(unittest.TestCase):
         self.assertIsNone(clip.sniff_ext(b"????", "", "https://x/_next/image?url=1"))
 
 
+class WidgetScanTest(unittest.TestCase):
+    """A scripted block: a run of top-level HTML elements, blank lines between them at most, holding a <script>."""
+
+    INSIDE = ('<div id="inside" style="padding:4px">\n  <div id="slot"></div>\n\n  <script>\n'
+              "  document.getElementById('slot').innerHTML = '<div>' + 1 + '</div></div>';\n  </script>\n</div>")
+    AFTER = '<div id="after">\n  <p>static</p>\n</div>\n\n<script>\nvar closing = "</div>";\n</script>'
+    STYLED = ('<div id="styled" class="box"></div>\n\n<style>\n.box { color: red; }\n</style>\n\n'
+              "<script>\ndocument.getElementById('styled').textContent = 'x';\n</script>")
+
+    def test_finds_the_three_layouts_with_their_ids_and_lines(self):
+        md = f"# Title\n\nProse.\n\n{self.INSIDE}\n\nMore prose.\n\n{self.AFTER}\n\n## Next\n\n{self.STYLED}\n\nEnd.\n"
+        blocks = clip.scripted_blocks(md)
+        self.assertEqual([b.id for b in blocks], ["inside", "after", "styled"])
+        self.assertEqual([md[b.start:b.end] for b in blocks], [self.INSIDE, self.AFTER, self.STYLED])
+        self.assertEqual([b.line for b in blocks], [5, 15, 25])
+
+    def test_ignores_fences_plain_html_and_inline_html(self):
+        md = (f"```html\n{self.AFTER}\n```\n\n"
+              '<div id="plain">\n  <p>no script here</p>\n</div>\n\n'
+              "<b>Note</b> this line starts with a tag but is prose.\n\n"
+              "A paragraph ends the run.\n\n<script>\nvar alone = 1;\n</script>\n")
+        blocks = clip.scripted_blocks(md)
+        self.assertEqual([md[b.start:b.end] for b in blocks], ["<script>\nvar alone = 1;\n</script>"])
+        self.assertEqual(blocks[0].id, "widget-1")
+
+    def test_an_unclosed_element_is_not_a_block(self):
+        self.assertEqual(clip.scripted_blocks('<div id="open">\n  <script>var a = 1;</script>\n'), [])
+
+
 class AttachmentBaseTest(unittest.TestCase):
     def test_settings(self):
         with tempfile.TemporaryDirectory() as tmp:

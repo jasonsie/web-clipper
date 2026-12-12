@@ -491,6 +491,94 @@ def find_svg_blocks(md: str) -> list:
     return blocks
 
 
+@dataclass
+class ScriptedBlock:
+    id: str     # the first element's id attribute, else widget-N
+    line: int   # 1-based line of the block's first element
+    start: int
+    end: int
+
+
+HTML_TOKEN_RE = re.compile(r"""<!--.*?-->|<(/?)([A-Za-z][\w:-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>""", re.S)
+RAW_TEXT_TAGS = ("script", "style")
+SCRIPT_OPEN_RE = re.compile(r"<script\b", re.I)
+ID_ATTR_RE = re.compile(r"""\bid\s*=\s*(["'])(.*?)\1""", re.S)
+
+
+def _raw_text_end(md: str, name: str, pos: int) -> Optional[int]:
+    close = re.compile(rf"</{name}\s*>", re.I).search(md, pos)
+    return close.end() if close else None
+
+
+def _element_end(md: str, start: int) -> Optional[tuple]:
+    """(tag name, offset just past the close tag) of the element opening at `start`; None if it never closes."""
+    opening = HTML_TOKEN_RE.match(md, start)
+    if not opening or not opening.group(2) or opening.group(1):
+        return None
+    name = opening.group(2).lower()
+    pos = opening.end()
+    if name in RAW_TEXT_TAGS:
+        end = _raw_text_end(md, name, pos)
+        return (name, end) if end else None
+    depth = 1
+    while depth:
+        token = HTML_TOKEN_RE.search(md, pos)
+        if not token:
+            return None
+        pos = token.end()
+        if not token.group(2):
+            continue  # a comment
+        inner = token.group(2).lower()
+        if inner in RAW_TEXT_TAGS and not token.group(1):
+            # Script and style bodies are not markup: a "</div>" inside a string must not close anything.
+            end = _raw_text_end(md, inner, pos)
+            if end is None:
+                return None
+            pos = end
+        elif inner == name and not token.group(3).rstrip().endswith("/"):
+            depth += -1 if token.group(1) else 1
+    return name, pos
+
+
+def scripted_blocks(md: str) -> list:
+    """Runs of top-level HTML elements, blank lines between them at most, that hold a <script>."""
+    fences = fenced_ranges(md)
+    blocks: list = []
+    run: list = []  # (tag name, start, end) of the elements in the run being read
+
+    def close_run() -> None:
+        if any(name == "script" or SCRIPT_OPEN_RE.search(md, start, end) for name, start, end in run):
+            start = run[0][1]
+            opening = HTML_TOKEN_RE.match(md, start)
+            ident = ID_ATTR_RE.search(opening.group(3)) if opening else None
+            blocks.append(ScriptedBlock(id=ident.group(2) if ident else f"widget-{len(blocks) + 1}",
+                                        line=md.count("\n", 0, start) + 1, start=start, end=run[-1][2]))
+        run.clear()
+
+    pos, size = 0, len(md)
+    while pos < size:
+        eol = md.find("\n", pos)
+        eol = size if eol == -1 else eol
+        if not md[pos:eol].strip():
+            pos = eol + 1  # a blank line keeps the run open
+            continue
+        element = None
+        if md[pos] == "<" and not any(a <= pos < b for a, b in fences):
+            element = _element_end(md, pos)
+        if element:
+            name, end = element
+            rest = md.find("\n", end)
+            rest = size if rest == -1 else rest
+            if not md[end:rest].strip():
+                run.append((name, pos, end))
+                pos = rest + 1
+                continue
+        close_run()
+        pos = eol + 1
+    close_run()
+    return blocks
+
+
 def wikilink(name: str, alt: str) -> str:
     alt = re.sub(r"\s+", " ", alt or "").replace("|", "/").replace("]]", "] ]").strip()
     return f"![[{name}|{alt}]]" if alt else f"![[{name}]]"

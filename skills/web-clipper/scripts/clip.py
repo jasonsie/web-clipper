@@ -579,6 +579,41 @@ def scripted_blocks(md: str) -> list:
     return blocks
 
 
+# `all:initial` stops the host page's inherited text styles (Obsidian's theme) at the wrapper; the
+# colour is spelled out because the initial one follows the host's light or dark scheme.
+WIDGET_STYLE = "all:initial;display:block;color:#000;pointer-events:none"
+WIDGET_OPEN_RE = re.compile(r'^<div data-clip-widget="', re.M)
+
+
+def seal_snapshot(snapshot: str, ident: str) -> str:
+    """Wrap a snapshot as one Markdown HTML block.
+
+    A blank line would end the block, so each one is written as a character reference that HTML
+    reads back as the same text. `[[` is written the same way so no wikilink is indexed from it.
+    """
+    lines: list = []
+    pending = 0
+    for line in snapshot.replace("[[", "&#91;[").split("\n"):
+        if not line:
+            pending += 1
+            continue
+        if not line.strip(" \t"):
+            line = ("&#9;" if line[0] == "\t" else "&#32;") + line[1:]
+        lines.append("&#10;" * pending + line)
+        pending = 0
+    ident = ident.replace("&", "&amp;").replace('"', "&quot;")
+    return f'<div data-clip-widget="{ident}" inert style="{WIDGET_STYLE}">\n' + "\n".join(lines) + "\n</div>"
+
+
+def widget_ranges(md: str) -> list:
+    """Each sealed snapshot's range: from its wrapper's first line to the blank line that ends the block."""
+    ranges = []
+    for match in WIDGET_OPEN_RE.finditer(md):
+        end = re.compile(r"\n[ \t]*(?:\n|$)").search(md, match.start())
+        ranges.append((match.start(), end.start() if end else len(md)))
+    return ranges
+
+
 def wikilink(name: str, alt: str) -> str:
     alt = re.sub(r"\s+", " ", alt or "").replace("|", "/").replace("]]", "] ]").strip()
     return f"![[{name}|{alt}]]" if alt else f"![[{name}]]"
@@ -707,7 +742,8 @@ class AssetStore:
 def localize_markdown(md: str, fetched: Fetched, base_url: str, store: AssetStore, ua: str, timeout: int,
                       warnings: list) -> tuple[str, dict]:
     """Replace every image/graph reference in `md` with a local wikilink; returns (markdown, stats)."""
-    fences = fenced_ranges(md)
+    # Inside a sealed snapshot an SVG or data: image is markup Obsidian renders; a wikilink there would not render.
+    fences = fenced_ranges(md) + widget_ranges(md)
     stats = {"saved": 0, "failed": 0, "graphs": 0, "svg_blocks": 0}
     dl_timeout = max(10, min(timeout, 30))
 

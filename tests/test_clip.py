@@ -221,6 +221,23 @@ class WidgetScanTest(unittest.TestCase):
         self.assertEqual(clip.scripted_blocks('<div id="open">\n  <script>var a = 1;</script>\n'), [])
 
 
+class WidgetSealTest(unittest.TestCase):
+    """A snapshot goes back into the Markdown as one HTML block, which a blank line would end."""
+
+    def test_blank_lines_become_character_references(self):
+        sealed = clip.seal_snapshot('<div id="w">\n<pre>a\n\n  \nb</pre>\n\n</div>', "w")
+        self.assertEqual(sealed, '<div data-clip-widget="w" inert '
+                                 'style="all:initial;display:block;color:#000;pointer-events:none">\n'
+                                 '<div id="w">\n<pre>a\n&#10;&#32; \nb</pre>\n&#10;</div>\n</div>')
+        self.assertTrue(all(line.strip(" \t") for line in sealed.split("\n")))
+
+    def test_wikilink_brackets_are_escaped_and_the_id_is_quoted(self):
+        sealed = clip.seal_snapshot("<p>[[A]] and ![[b.png]]</p>", 'a"b')
+        self.assertIn("<p>&#91;[A]] and !&#91;[b.png]]</p>", sealed)
+        self.assertNotIn("[[", sealed)
+        self.assertIn('data-clip-widget="a&quot;b"', sealed)
+
+
 class AttachmentBaseTest(unittest.TestCase):
     def test_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -287,6 +304,21 @@ class LocalizeTest(unittest.TestCase):
             self.assertEqual(store2.add("https://cdn.test/a.png", png, "png", "image/png", "recorded", "a"),
                              "t-01-a.png")
             self.assertEqual(len(list((vault / "raw/assets/t").iterdir())), 6)
+
+    def test_a_sealed_snapshot_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = make_vault(Path(tmp))
+            data = base64.b64encode(png_bytes()).decode()
+            snapshot = clip.seal_snapshot(
+                '<div id="w"><svg width="60" height="60"><rect width="9" height="9"></rect></svg>'
+                f'<img src="data:image/png;base64,{data}" width="64" height="64"></div>', "w")
+            md = f"Before.\n\n{snapshot}\n\n<svg xmlns='http://www.w3.org/2000/svg'><circle r='1'/></svg>\n"
+            store = clip.AssetStore(vault / "raw/assets/t", "t", vault)
+            fetched = clip.Fetched(html="", url="https://site.test/", via="test")
+            out, stats = clip.localize_markdown(md, fetched, fetched.url, store, "UA", 5, [])
+            self.assertIn(snapshot, out)                # its inline SVG and data: image stay markup
+            self.assertEqual((stats["saved"], stats["svg_blocks"]), (1, 1))
+            self.assertIn("![[t-01-graph.svg]]", out)   # the SVG outside the snapshot is still saved
 
 
 class AdoptTest(unittest.TestCase):

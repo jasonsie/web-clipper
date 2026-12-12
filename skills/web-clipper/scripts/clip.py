@@ -13,6 +13,7 @@ Usage
                       [--assets-dir DIR] [--no-assets] [--keep-html] [--force]
                       [--timeout S] [--wait-for MS] [--user-agent UA] [--min-graph-px N] [--json]
     web-clipper --localize NOTE.md [--vault DIR] [--assets-dir DIR] [--json]
+    web-clipper --widgets FILE.md [--dry-run] [--json]      # scripted HTML blocks -> static snapshots
     web-clipper --adopt RAW.md --to DEST.md [--stem STEM] [--dry-run] [--vault DIR] [--json]
     web-clipper --release RAW.md [--vault DIR] [--json]     # after a good adoption: drop the raw copy
     web-clipper --unadopt RAW.md [--vault DIR] [--json]     # after a bad one: drop the adopted copy
@@ -26,7 +27,8 @@ Limitation and recourse
 
 Exit codes
     0 ok · 1 usage/preflight · 2 fetch failed or blocked (use --html) · 3 output exists
-    4 convert failed · 5 note written but some assets failed (left as remote links)
+    4 convert failed, or with --widgets a block failed and the file is unchanged
+    5 note written but some assets failed (left as remote links)
 """
 from __future__ import annotations
 

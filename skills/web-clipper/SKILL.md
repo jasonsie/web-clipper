@@ -1,12 +1,13 @@
 ---
 name: web-clipper
-description: Clip a web page into an Obsidian vault the way Obsidian Web Clipper does — the full body under the clip frontmatter (source/title/author/published/created/description/tags rows) with every image, inline SVG and canvas graph saved locally as wikilinked attachments. Use when asked to clip, save, archive or "crawl back" a URL, or to localize remote images in an existing clip. A page that cannot be fetched headlessly is saved from the user's browser and passed back with --html.
+description: Clip a web page into an Obsidian vault the way Obsidian Web Clipper does — the full body under the clip frontmatter (source/title/author/published/created/description/tags rows) with every image, inline SVG and canvas graph saved locally as wikilinked attachments. Use when asked to clip, save, archive or "crawl back" a URL, to localize remote images in an existing clip, or to make a Markdown file's scripted HTML widget show in Obsidian (--widgets). A page that cannot be fetched headlessly is saved from the user's browser and passed back with --html.
 ---
 
 # Web Clipper
 
 `$ARGUMENTS — <url> [--out <dir|file.md>] [--html <file>] [--keep-html] [--force]`
 `$ARGUMENTS — --localize <existing-note.md>`
+`$ARGUMENTS — --widgets <file.md> [--dry-run]`
 `$ARGUMENTS — --adopt <raw-clip.md> --to <dest.md> | --release <raw-clip.md> | --unadopt <raw-clip.md>`
 
 ## What it produces
@@ -52,7 +53,8 @@ web-clipper <url> --json               # machine-readable summary
 ```
 
 Exit codes: `0` ok · `1` prerequisites or usage · `2` fetch failed or page blocked (see below) ·
-`3` output exists (use `--force`) · `4` conversion failed · `5` note written but some assets stayed remote.
+`3` output exists (use `--force`) · `4` conversion failed, or a `--widgets` block failed ·
+`5` note written but some assets stayed remote.
 
 After a run, read the summary on stderr and tell the user the note path, how many assets were saved,
 and every warning verbatim. Do not post-edit the clip with Write/Edit; rerun with `--force` instead.
@@ -78,6 +80,39 @@ web-clipper --unadopt "raw/X.md" --json                                  # bad: 
   image folder only for a recorded adoption whose note still exists; `--unadopt` deletes the adopted note and
   its images and keeps the raw clip. Both delete only files the adoption listed.
 - `--localize` on an adopted note saves new images into its `<stem>/` folder.
+
+## Show a scripted widget: `--widgets`
+
+A **scripted block** is raw HTML in a Markdown file that holds a `<script>`, such as an interactive
+demo in a README. Obsidian strips scripts, so the block shows almost nothing there. `--widgets` runs
+each block once in an offline browser and puts its **snapshot** in the block's place: the static HTML
+the script left, which Obsidian shows as the page does. A snapshot is a picture in HTML; nothing in it
+can be clicked.
+
+```bash
+web-clipper --widgets "raw/x.md" --dry-run --json   # list the blocks: no browser, nothing written
+web-clipper --widgets "raw/x.md" --json             # replace every block with its snapshot
+```
+
+- **Block**: a run of top-level HTML elements, blank lines between them at most, with a `<script>`
+  among them. Fenced code is skipped. Its `id` is the first element's `id`, else `widget-N`.
+- **Snapshot**: one `<div data-clip-widget="<id>" inert …>…</div>` with no blank line inside. Keep it
+  byte for byte when you move or copy it: a blank line ends the HTML block in Obsidian. `--localize`
+  leaves its inline SVG and `data:` images in place.
+- **Repeatable**: the same file gives the same snapshot. The block gets no network, a clock that starts
+  at 2026-01-01T00:00:00Z and runs one second, and a seeded `Math.random`.
+- **All or nothing**: exit `0` when every block was replaced, or none was found. Exit `4` when a block
+  threw, asked for the network or rendered nothing: the file is unchanged, and each failed block's
+  `error` says why. Exit `1` for a missing file or missing Playwright.
+- **`--json`**: `note`, `via` (`widgets`), `widgets` (`found`, `rendered`, `failed`), `blocks` (`id`,
+  `line`, `status`, `chars`, and `error` when failed), `changed`, `dry_run`, `warnings`.
+- **Limits**: only the first state is kept; what a click, a tab or a slider would show is not in the
+  snapshot. `:hover` rules, animations and rules for another screen size are dropped, and a warning
+  counts them. A range input is drawn as plain elements and a canvas becomes an inline PNG. A visible
+  checkbox, select or text input takes the vault theme's look. The bytes come from Chromium, so another
+  Chromium version may write different ones.
+
+It needs Python Playwright with Chromium only, not Node or the Clipper CLI.
 
 ## Limitation, and the one recourse: `--html`
 

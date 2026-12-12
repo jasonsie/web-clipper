@@ -36,5 +36,6 @@ depends on it (`web-clipper@web-clipper-marketplace`, `^2.1`). `CLAUDE.md` links
 ```bash
 python3 -m unittest discover -s tests -v   # Python 3.9+
 claude plugin validate .
-claude --plugin-dir .                      # a session with this checkout instead of the installed copy
+# By hand, in a terminal: `claude --plugin-dir .` opens a session with this checkout instead of the
+# installed copy. It is not a check: `ai-dotfiles ship-pr` runs every command here unattended.
 ```

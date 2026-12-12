@@ -711,6 +711,74 @@ class EndToEndWidgetsTest(unittest.TestCase):
             self.assertEqual(json.loads(again.stdout)["widgets"]["found"], 0)
             self.assertEqual(note.read_text(), out)
 
+    HOSTILE_THEME = """
+        .host { font: italic 22px/2 Courier; color: red; letter-spacing: 3px; text-align: right; }
+        div, span { letter-spacing: 1px; box-sizing: border-box; }
+        button { height: 44px; padding: 20px; background: red; color: lime; border: 5px solid blue;
+                 box-shadow: 0 0 9px red; display: inline-flex; font-size: 30px; font-weight: 900; }
+        h1, h2, h3, h4 { font-size: 40px; color: red; margin: 40px; font-family: Courier; }
+        p { margin: 40px; line-height: 3; color: red; }
+        pre, code { background: red; padding: 30px; font-size: 30px; color: lime; white-space: normal; }
+        img { max-width: 10px; border: 4px solid red; }
+        .pill { width: 10%; background: blue; }
+        #fw-range { height: 99px; }
+    """
+    MEASURE_JS = """() => Array.from(document.querySelectorAll('[data-clip-widget] *')).map((el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return [el.tagName, el.id, Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height),
+                cs.color, cs.backgroundColor, cs.fontSize, cs.fontFamily, cs.fontWeight, cs.letterSpacing].join('|');
+    })"""
+
+    def test_a_host_theme_does_not_change_the_snapshot(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory() as tmp:
+            note, proc, _ = self.render(tmp)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            snapshot = re.search(r'<div data-clip-widget=.*?\n</div>(?=\n\n)', note.read_text(), re.S).group(0)
+            pages = {
+                "plain": f'<!doctype html><body style="margin:0">{snapshot}</body>',
+                "themed": (f"<!doctype html><style>{self.HOSTILE_THEME}</style>"
+                           f'<body style="margin:0"><div class="host">{snapshot}</div></body>'),
+            }
+            measured = {}
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True)
+                try:
+                    for name, html in pages.items():
+                        page = browser.new_page(viewport={"width": 840, "height": 900})
+                        page.set_content(html)
+                        measured[name] = page.evaluate(self.MEASURE_JS)
+                        page.close()
+                finally:
+                    browser.close()
+            self.assertGreater(len(measured["plain"]), 12)
+            self.assertEqual(measured["themed"], measured["plain"])
+
+    def test_one_failed_block_leaves_the_file_untouched(self):
+        good = '<div id="good"></div>\n\n<script>\ndocument.getElementById("good").textContent = "ok";\n</script>'
+        cases = {
+            "throws": ('<div id="bad"></div>\n\n<script>\nthrow new Error("boom");\n</script>', "boom"),
+            "fetches": ('<div id="bad"></div>\n\n<script>\nfetch("https://example.invalid/data.json");\n</script>',
+                        "network request blocked: https://example.invalid/data.json"),
+            "loads": ('<div id="bad"><img src="https://example.invalid/pixel.png"></div>\n\n'
+                      "<script>\nvar harmless = 1;\n</script>",
+                      "network request blocked: https://example.invalid/pixel.png"),
+            "empty": ("<script>\nvar nothing = 1;\n</script>", "rendered no element"),
+        }
+        for name, (bad, message) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                text = f"# Two blocks\n\n{good}\n\nBetween.\n\n{bad}\n\nEnd.\n"
+                note, proc, summary = self.render(tmp, text=text)
+                self.assertEqual(proc.returncode, clip.EXIT_CONVERT, proc.stderr)
+                self.assertEqual(note.read_text(), text)
+                self.assertEqual(summary["widgets"], {"found": 2, "rendered": 1, "failed": 1})
+                self.assertEqual(summary["changed"], False)
+                self.assertEqual([b["status"] for b in summary["blocks"]], ["rendered", "failed"])
+                self.assertIn(message, summary["blocks"][1]["error"])
+                self.assertNotIn("error", summary["blocks"][0])
+                self.assertEqual(summary["warnings"], ["1 of 2 blocks failed; the file was not changed"])
+
 
 if __name__ == "__main__":
     unittest.main()

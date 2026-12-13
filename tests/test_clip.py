@@ -11,6 +11,7 @@ import io
 import importlib.util
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -33,6 +34,7 @@ sys.modules[SPEC.name] = clip  # @dataclass looks its module up here
 SPEC.loader.exec_module(clip)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample.html"
+WIDGET_FIXTURE = Path(__file__).parent / "fixtures" / "widget.md"
 CLI = Path(os.environ.get("OBSIDIAN_CLIPPER_CLI") or clip.DEFAULT_CLI)
 
 # The --json summary keys other plugins read (zkfy reads note, assets, warnings).
@@ -44,6 +46,8 @@ ASSET_KEYS = {"saved", "failed", "graphs", "svg_blocks"}
 ADOPT_KEYS = {"note", "adopted_from", "assets_dir", "assets", "dry_run", "warnings"}
 RELEASE_KEYS = {"note", "adopted_to", "released", "warnings"}
 UNADOPT_KEYS = {"note", "removed", "warnings"}
+# zkfy's clip-to-zk reads these from --widgets.
+WIDGETS_KEYS = {"note", "via", "widgets", "blocks", "changed", "dry_run", "warnings"}
 
 
 def png_bytes(width=64, height=64, rgb=(200, 50, 50)):
@@ -192,6 +196,52 @@ class MarkdownScanTest(unittest.TestCase):
         self.assertIsNone(clip.sniff_ext(b"????", "", "https://x/_next/image?url=1"))
 
 
+class WidgetScanTest(unittest.TestCase):
+    """A scripted block: a run of top-level HTML elements, blank lines between them at most, holding a <script>."""
+
+    INSIDE = ('<div id="inside" style="padding:4px">\n  <div id="slot"></div>\n\n  <script>\n'
+              "  document.getElementById('slot').innerHTML = '<div>' + 1 + '</div></div>';\n  </script>\n</div>")
+    AFTER = '<div id="after">\n  <p>static</p>\n</div>\n\n<script>\nvar closing = "</div>";\n</script>'
+    STYLED = ('<div id="styled" class="box"></div>\n\n<style>\n.box { color: red; }\n</style>\n\n'
+              "<script>\ndocument.getElementById('styled').textContent = 'x';\n</script>")
+
+    def test_finds_the_three_layouts_with_their_ids_and_lines(self):
+        md = f"# Title\n\nProse.\n\n{self.INSIDE}\n\nMore prose.\n\n{self.AFTER}\n\n## Next\n\n{self.STYLED}\n\nEnd.\n"
+        blocks = clip.scripted_blocks(md)
+        self.assertEqual([b.id for b in blocks], ["inside", "after", "styled"])
+        self.assertEqual([md[b.start:b.end] for b in blocks], [self.INSIDE, self.AFTER, self.STYLED])
+        self.assertEqual([b.line for b in blocks], [5, 15, 25])
+
+    def test_ignores_fences_plain_html_and_inline_html(self):
+        md = (f"```html\n{self.AFTER}\n```\n\n"
+              '<div id="plain">\n  <p>no script here</p>\n</div>\n\n'
+              "<b>Note</b> this line starts with a tag but is prose.\n\n"
+              "A paragraph ends the run.\n\n<script>\nvar alone = 1;\n</script>\n")
+        blocks = clip.scripted_blocks(md)
+        self.assertEqual([md[b.start:b.end] for b in blocks], ["<script>\nvar alone = 1;\n</script>"])
+        self.assertEqual(blocks[0].id, "widget-1")
+
+    def test_an_unclosed_element_is_not_a_block(self):
+        self.assertEqual(clip.scripted_blocks('<div id="open">\n  <script>var a = 1;</script>\n'), [])
+
+
+class WidgetSealTest(unittest.TestCase):
+    """A snapshot goes back into the Markdown as one HTML block, which a blank line would end."""
+
+    def test_blank_lines_become_character_references(self):
+        sealed = clip.seal_snapshot('<div id="w">\n<pre>a\n\n  \nb</pre>\n\n</div>', "w")
+        self.assertEqual(sealed, '<div data-clip-widget="w" inert '
+                                 'style="all:initial;display:block;color:#000;pointer-events:none">\n'
+                                 '<div id="w">\n<pre>a\n&#10;&#32; \nb</pre>\n&#10;</div>\n</div>')
+        self.assertTrue(all(line.strip(" \t") for line in sealed.split("\n")))
+
+    def test_wikilink_brackets_are_escaped_and_the_id_is_quoted(self):
+        sealed = clip.seal_snapshot("<p>[[A]] and ![[b.png]]</p>", 'a"b')
+        self.assertIn("<p>&#91;[A]] and !&#91;[b.png]]</p>", sealed)
+        self.assertNotIn("[[", sealed)
+        self.assertIn('data-clip-widget="a&quot;b"', sealed)
+
+
 class AttachmentBaseTest(unittest.TestCase):
     def test_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,6 +308,21 @@ class LocalizeTest(unittest.TestCase):
             self.assertEqual(store2.add("https://cdn.test/a.png", png, "png", "image/png", "recorded", "a"),
                              "t-01-a.png")
             self.assertEqual(len(list((vault / "raw/assets/t").iterdir())), 6)
+
+    def test_a_sealed_snapshot_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = make_vault(Path(tmp))
+            data = base64.b64encode(png_bytes()).decode()
+            snapshot = clip.seal_snapshot(
+                '<div id="w"><svg width="60" height="60"><rect width="9" height="9"></rect></svg>'
+                f'<img src="data:image/png;base64,{data}" width="64" height="64"></div>', "w")
+            md = f"Before.\n\n{snapshot}\n\n<svg xmlns='http://www.w3.org/2000/svg'><circle r='1'/></svg>\n"
+            store = clip.AssetStore(vault / "raw/assets/t", "t", vault)
+            fetched = clip.Fetched(html="", url="https://site.test/", via="test")
+            out, stats = clip.localize_markdown(md, fetched, fetched.url, store, "UA", 5, [])
+            self.assertIn(snapshot, out)                # its inline SVG and data: image stay markup
+            self.assertEqual((stats["saved"], stats["svg_blocks"]), (1, 1))
+            self.assertIn("![[t-01-graph.svg]]", out)   # the SVG outside the snapshot is still saved
 
 
 class AdoptTest(unittest.TestCase):
@@ -442,6 +507,35 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(summary["assets"]["saved"], 1)
             self.assertIn("![[clip-01-inline.png|Dot]]", note.read_text())
 
+    def test_widgets_dry_run_json_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "Lesson.md"
+            text = f"# Lesson\n\n{WidgetScanTest.AFTER}\n\nProse.\n"
+            note.write_text(text)
+            proc = subprocess.run([str(BIN), "--widgets", str(note), "--dry-run", "--json"], capture_output=True,
+                                  text=True, cwd=tmp, timeout=60)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(set(summary), WIDGETS_KEYS)
+            self.assertEqual(summary["widgets"], {"found": 1, "rendered": 0, "failed": 0})
+            self.assertEqual(summary["blocks"], [{"id": "after", "line": 3, "status": "found",
+                                                  "chars": len(WidgetScanTest.AFTER)}])
+            self.assertEqual((summary["note"], summary["via"], summary["changed"], summary["dry_run"]),
+                             (str(note.resolve()), "widgets", False, True))
+            self.assertEqual(note.read_text(), text)
+            # A note without a scripted block is done at once, browser or not.
+            plain = Path(tmp) / "Plain.md"
+            plain.write_text("# Nothing scripted\n\n<div>static</div>\n")
+            proc = subprocess.run([str(BIN), "--widgets", str(plain), "--json"], capture_output=True, text=True,
+                                  cwd=tmp, timeout=60)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual((summary["widgets"]["found"], summary["blocks"], summary["changed"]), (0, [], False))
+            missing = subprocess.run([str(BIN), "--widgets", "nope.md"], capture_output=True, text=True, cwd=tmp,
+                                     timeout=30)
+            self.assertEqual(missing.returncode, clip.EXIT_USAGE, missing.stderr)
+            self.assertIn("note not found", missing.stderr)
+
 
 class PackagingTest(unittest.TestCase):
     """The names and the version zkfy's dependency entry resolves against."""
@@ -547,6 +641,143 @@ class EndToEndPlaywrightTest(unittest.TestCase):
             self.assertIn("![[old-clip-01-img1.png|First]]", text)
             self.assertIn("![[old-clip-02-img2.png|Second]]", text)
             self.assertTrue((vault / "raw/assets/old-clip/old-clip-01-img1.png").is_file())
+
+
+@unittest.skipUnless(playwright_ok(), "needs Playwright")
+class EndToEndWidgetsTest(unittest.TestCase):
+    def render(self, tmp, name="Lesson.md", text=None):
+        note = Path(tmp) / name
+        note.write_text(text if text is not None else WIDGET_FIXTURE.read_text())
+        proc = run_clip("--widgets", str(note), "--json", cwd=tmp)
+        return note, proc, (json.loads(proc.stdout) if proc.stdout.strip() else {})
+
+    def test_a_scripted_block_becomes_its_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            note, proc, summary = self.render(tmp)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            self.assertEqual(set(summary), WIDGETS_KEYS)
+            self.assertEqual(summary["widgets"], {"found": 1, "rendered": 1, "failed": 0})
+            self.assertEqual((summary["changed"], summary["dry_run"]), (True, False))
+            out = note.read_text()
+            head = "# Widget fixture\n\nProse before the widget.\n\n"
+            opening = ('<div data-clip-widget="fixture-widget" inert '
+                       'style="all:initial;display:block;color:#000;pointer-events:none">\n')
+            tail = "\n</div>\n\nProse after the widget.\n"
+            self.assertTrue(out.startswith(head + opening), out[:200])
+            self.assertTrue(out.endswith(tail), out[-200:])
+            snapshot = out[len(head):-len("\n\nProse after the widget.\n")]
+            self.assertEqual(summary["blocks"], [{"id": "fixture-widget", "line": 5, "status": "rendered",
+                                                  "chars": len(snapshot)}])
+            self.assertTrue(all(line.strip(" \t") for line in snapshot.split("\n")))   # one HTML block
+            for gone in ("<script", "<style", "onclick", "fwClicked", "<canvas", "<input"):
+                self.assertNotIn(gone, snapshot)
+            # The clock starts paused at 2026-01-01T00:00:00Z and is run for one second.
+            self.assertIn('<div id="fw-ticks" style="all:revert;">ticks: 10</div>', snapshot)
+            self.assertIn('<div id="fw-year" style="all:revert;">year: 2026</div>', snapshot)
+            self.assertIn('<pre id="fw-pre" style="all:revert;">first\n&#10;third &#91;[not a link]]</pre>', snapshot)
+            # A style rule's declarations move onto the elements it matches; a :hover rule is dropped.
+            pill = re.search(r'<p class="pill" style="all:revert;([^"]*)">styled by a rule</p>', snapshot)
+            self.assertIsNotNone(pill, snapshot)
+            self.assertIn("background-color: rgb(52, 168, 83)", pill.group(1))
+            self.assertIn("color: rgb(255, 255, 255)", pill.group(1))
+            self.assertNotIn("red", pill.group(1))
+            self.assertEqual(summary["warnings"],
+                             ["fixture-widget: 1 style rule not kept (hover, animation or another screen size)"])
+            self.assertIn("width: 50%", pill.group(1))   # the computed value, not the pixels it resolved to
+            # Every element first drops the host page's rules, then states its own.
+            self.assertIn('<h3 style="all:revert;margin: 0 0 8px 0;">Fixture Widget</h3>', snapshot)
+            self.assertIn('<button id="fw-button" style="all:revert;">Run</button>', snapshot)
+            # A range input is drawn as elements: Obsidian restyles the native control.
+            slider = re.search(r'<span id="fw-range" data-clip-control="range"[^>]*>', snapshot)
+            self.assertIsNotNone(slider, snapshot)
+            self.assertIn('data-min="0" data-max="200" data-value="50"', slider.group(0))
+            tracks = re.findall(r"linear-gradient\(to right, (rgb\([^)]*\)) [^,]*, (rgb\([^)]*\)) 0\)", snapshot)
+            # Fill in the accent colour; the track is dark where the accent is too pale for a light one.
+            self.assertEqual(tracks, [("rgb(66, 133, 244)", "rgb(239, 239, 239)"),
+                                      ("rgb(251, 188, 4)", "rgb(59, 59, 59)")])
+            # A canvas keeps its pixels as a data: image.
+            canvas = re.search(r'<img id="fw-canvas"[^>]*src="data:image/png;base64,([A-Za-z0-9+/=]+)"', snapshot)
+            self.assertIsNotNone(canvas, snapshot[:400])
+            png = base64.b64decode(canvas.group(1))
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            # The picture's own size is the canvas's, so CSS scales it as it scaled the canvas.
+            self.assertEqual(struct.unpack(">II", png[16:24]), (40, 20))
+            self.assertNotRegex(canvas.group(0), r'\s(width|height)="')
+            # Same source, same bytes; and a rendered note has nothing left to render.
+            twin, proc2, _ = self.render(tmp, "Twin.md")
+            self.assertEqual(proc2.returncode, clip.EXIT_OK, proc2.stderr)
+            self.assertEqual(twin.read_text(), out)
+            again = run_clip("--widgets", str(note), "--json", cwd=tmp)
+            self.assertEqual(json.loads(again.stdout)["widgets"]["found"], 0)
+            self.assertEqual(note.read_text(), out)
+
+    HOSTILE_THEME = """
+        .host { font: italic 22px/2 Courier; color: red; letter-spacing: 3px; text-align: right; }
+        div, span { letter-spacing: 1px; box-sizing: border-box; }
+        button { height: 44px; padding: 20px; background: red; color: lime; border: 5px solid blue;
+                 box-shadow: 0 0 9px red; display: inline-flex; font-size: 30px; font-weight: 900; }
+        h1, h2, h3, h4 { font-size: 40px; color: red; margin: 40px; font-family: Courier; }
+        p { margin: 40px; line-height: 3; color: red; }
+        pre, code { background: red; padding: 30px; font-size: 30px; color: lime; white-space: normal; }
+        img { max-width: 10px; border: 4px solid red; }
+        .pill { width: 10%; background: blue; }
+        #fw-range { height: 99px; }
+    """
+    MEASURE_JS = """() => Array.from(document.querySelectorAll('[data-clip-widget] *')).map((el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return [el.tagName, el.id, Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height),
+                cs.color, cs.backgroundColor, cs.fontSize, cs.fontFamily, cs.fontWeight, cs.letterSpacing].join('|');
+    })"""
+
+    def test_a_host_theme_does_not_change_the_snapshot(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory() as tmp:
+            note, proc, _ = self.render(tmp)
+            self.assertEqual(proc.returncode, clip.EXIT_OK, proc.stderr)
+            snapshot = re.search(r'<div data-clip-widget=.*?\n</div>(?=\n\n)', note.read_text(), re.S).group(0)
+            pages = {
+                "plain": f'<!doctype html><body style="margin:0">{snapshot}</body>',
+                "themed": (f"<!doctype html><style>{self.HOSTILE_THEME}</style>"
+                           f'<body style="margin:0"><div class="host">{snapshot}</div></body>'),
+            }
+            measured = {}
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True)
+                try:
+                    for name, html in pages.items():
+                        page = browser.new_page(viewport={"width": 840, "height": 900})
+                        page.set_content(html)
+                        measured[name] = page.evaluate(self.MEASURE_JS)
+                        page.close()
+                finally:
+                    browser.close()
+            self.assertGreater(len(measured["plain"]), 12)
+            self.assertEqual(measured["themed"], measured["plain"])
+
+    def test_one_failed_block_leaves_the_file_untouched(self):
+        good = '<div id="good"></div>\n\n<script>\ndocument.getElementById("good").textContent = "ok";\n</script>'
+        cases = {
+            "throws": ('<div id="bad"></div>\n\n<script>\nthrow new Error("boom");\n</script>', "boom"),
+            "fetches": ('<div id="bad"></div>\n\n<script>\nfetch("https://example.invalid/data.json");\n</script>',
+                        "network request blocked: https://example.invalid/data.json"),
+            "loads": ('<div id="bad"><img src="https://example.invalid/pixel.png"></div>\n\n'
+                      "<script>\nvar harmless = 1;\n</script>",
+                      "network request blocked: https://example.invalid/pixel.png"),
+            "empty": ("<script>\nvar nothing = 1;\n</script>", "rendered no element"),
+        }
+        for name, (bad, message) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                text = f"# Two blocks\n\n{good}\n\nBetween.\n\n{bad}\n\nEnd.\n"
+                note, proc, summary = self.render(tmp, text=text)
+                self.assertEqual(proc.returncode, clip.EXIT_CONVERT, proc.stderr)
+                self.assertEqual(note.read_text(), text)
+                self.assertEqual(summary["widgets"], {"found": 2, "rendered": 1, "failed": 1})
+                self.assertEqual(summary["changed"], False)
+                self.assertEqual([b["status"] for b in summary["blocks"]], ["rendered", "failed"])
+                self.assertIn(message, summary["blocks"][1]["error"])
+                self.assertNotIn("error", summary["blocks"][0])
+                self.assertEqual(summary["warnings"], ["1 of 2 blocks failed; the file was not changed"])
 
 
 if __name__ == "__main__":

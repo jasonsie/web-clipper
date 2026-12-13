@@ -11,6 +11,9 @@
 //   phase "replace" — swap tagged elements for sized <img> placeholders that
 //                     point at the synthetic host; clip.py substitutes the
 //                     captured bytes when it localizes assets.
+//   phase "snapshot" — (--widgets) the page is one scripted block after its script ran:
+//                     make it static (style rules inline, range inputs and canvases as
+//                     elements, nothing that runs or loads) and return its HTML.
 //
 // The file must stay a single function expression (Playwright evaluates it
 // and calls it with the argument object).
@@ -150,6 +153,168 @@
       replaced++;
     }
     return { replaced };
+  }
+
+  if (phase === 'snapshot') {
+    // The page holds one scripted block whose script has run. Make what it left static and return it.
+    const body = document.body;
+    const stats = { rules_inlined: 0, rules_dropped: 0, ranges: 0, canvases: 0, removed: 0, unprotected: 0 };
+    const DYNAMIC = /:(hover|focus|focus-within|focus-visible|active|visited|target)\b|::/;
+
+    // 1. Style rules: write the computed value of each declared property onto the elements a rule
+    //    matches. The cascade is already resolved there, and no <style> has to survive in the note.
+    const declared = new Map();
+    const visit = (rules) => {
+      for (const rule of Array.from(rules)) {
+        if (rule.type === CSSRule.STYLE_RULE) {
+          for (const selector of rule.selectorText.split(',')) {
+            let matched = [];
+            if (!DYNAMIC.test(selector)) {
+              try { matched = Array.from(body.querySelectorAll(selector)); } catch (e) { matched = []; }
+            }
+            if (!matched.length) { stats.rules_dropped++; continue; }
+            for (const el of matched) {
+              const props = declared.get(el) || new Set();
+              for (let i = 0; i < rule.style.length; i++) props.add(rule.style[i]);
+              declared.set(el, props);
+            }
+          }
+        } else if (rule.type === CSSRule.MEDIA_RULE) {
+          if (matchMedia(rule.conditionText).matches) visit(rule.cssRules);
+          else stats.rules_dropped++; // written for another screen size than the one rendered
+        } else if (rule.type === CSSRule.SUPPORTS_RULE) {
+          visit(rule.cssRules);
+        } else {
+          stats.rules_dropped++; // @keyframes, @font-face, @import: nothing static to keep
+        }
+      }
+    };
+    for (const sheet of Array.from(document.styleSheets)) {
+      if (sheet.ownerNode && sheet.ownerNode.id === 'clip-freeze') continue;
+      let rules = null;
+      try { rules = sheet.cssRules; } catch (e) { rules = null; }
+      if (rules) visit(rules);
+    }
+    for (const [el, props] of declared) {
+      const resolved = getComputedStyle(el);
+      const map = el.computedStyleMap ? el.computedStyleMap() : null;
+      for (const prop of props) {
+        // The freeze sheet forces these to none; a static copy has no use for them.
+        if (/^(transition|animation)/.test(prop) || el.style.getPropertyValue(prop)) continue;
+        // The computed value keeps `50%` and `auto`; getComputedStyle would give the pixels they came to.
+        let value = '';
+        try { const v = map && map.get(prop); value = v ? v.toString() : ''; } catch (e) { value = ''; }
+        value = value || resolved.getPropertyValue(prop);
+        if (value) { el.style.setProperty(prop, value); stats.rules_inlined++; }
+      }
+    }
+
+    // 2. Range inputs: a host page restyles the native control through pseudo-elements, which
+    //    inline styles cannot reach. Draw track and thumb as elements instead, with the colours and
+    //    sizes Chromium gives the native control (measured from a screenshot): a bordered track,
+    //    a 16px thumb, and a dark track when the accent colour is too pale for a light one.
+    const luminance = (rgb) => {
+      const [r, g, b] = rgb.map((v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (a, b) => {
+      const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    const LIGHT_TRACK = [239, 239, 239];
+    const DARK_TRACK = [59, 59, 59];
+    for (const input of Array.from(body.querySelectorAll('input[type="range"]'))) {
+      const cs = getComputedStyle(input);
+      const min = parseFloat(input.min || '0');
+      const max = parseFloat(input.max || '100');
+      const value = parseFloat(input.value);
+      const share = max > min ? Math.min(1, Math.max(0, (value - min) / (max - min))) : 0;
+      const accent = cs.accentColor && cs.accentColor !== 'auto' ? cs.accentColor : 'rgb(0, 117, 255)';
+      const channels = (accent.match(/[\d.]+/g) || []).slice(0, 3).map(Number);
+      const pale = channels.length === 3 && contrast(channels, LIGHT_TRACK) < 3
+        && contrast(channels, LIGHT_TRACK) < contrast(channels, DARK_TRACK);
+      const track = pale ? 'rgb(59, 59, 59)' : 'rgb(239, 239, 239)';
+      const edge = pale ? 'rgb(133, 133, 133)' : 'rgba(118, 118, 118, 0.5)';
+      const part = (css) => { const s = document.createElement('span'); s.setAttribute('style', css); return s; };
+      const span = document.createElement('span');
+      if (input.id) span.id = input.id;
+      span.setAttribute('data-clip-control', 'range');
+      span.setAttribute('data-min', String(min));
+      span.setAttribute('data-max', String(max));
+      span.setAttribute('data-value', String(value));
+      // The native control sits on the text line with its bottom margin hanging below it (measured);
+      // an empty inline-block sits on its margin edge, so it is lowered by that margin.
+      const drop = -parseFloat(cs.marginBottom) || 0;
+      const align = cs.verticalAlign === 'baseline' && drop ? drop + 'px' : cs.verticalAlign;
+      span.setAttribute('style', 'display:' + cs.display + ';position:relative;vertical-align:' + align + ';'
+        + 'width:' + (input.style.width || cs.width) + ';height:' + cs.height + ';margin:' + cs.margin + ';');
+      // The track is 8px thick, or as thick as a lower box allows, and 1px shorter than the box at
+      // each end. Its fill ends under the thumb's centre; the border is painted over fill and track.
+      const thick = Math.min(8, parseFloat(cs.height) || 8);
+      span.appendChild(part('position:absolute;left:1px;right:1px;top:calc(50% - ' + thick / 2 + 'px);height:' + thick
+        + 'px;box-sizing:border-box;border:1px solid ' + edge + ';border-radius:' + thick / 2 + 'px;background-origin:border-box;'
+        + 'background-image:linear-gradient(to right, ' + accent + ' calc(7px + (100% - 14px) * ' + share.toFixed(4)
+        + '), ' + track + ' 0);'));
+      span.appendChild(part('position:absolute;top:calc(50% - 8px);left:calc((100% - 16px) * ' + share.toFixed(4) + ');'
+        + 'width:16px;height:16px;border-radius:50%;background:' + accent + ';'));
+      input.replaceWith(span);
+      stats.ranges++;
+    }
+
+    // 3. Canvases: the picture exists only as pixels, so it becomes a data: image of the same size.
+    for (const canvas of Array.from(body.querySelectorAll('canvas'))) {
+      let url = '';
+      try { url = canvas.toDataURL('image/png'); } catch (e) { return { error: 'canvas cannot be read: ' + e.message }; }
+      if (!url.startsWith('data:image/png')) { canvas.remove(); continue; } // a 0x0 canvas has no picture
+      // No width/height attributes: on an <img> they set a CSS size, on a canvas only the picture's
+      // size, which the PNG already carries. The copied style then scales both the same way.
+      const img = document.createElement('img');
+      for (const name of ['id', 'class', 'style']) {
+        if (canvas.getAttribute(name)) img.setAttribute(name, canvas.getAttribute(name));
+      }
+      img.setAttribute('alt', label(canvas));
+      img.setAttribute('src', url);
+      canvas.replaceWith(img);
+      stats.canvases++;
+    }
+
+    // 4. Form state lives in properties; a serialized copy needs it in attributes.
+    for (const input of Array.from(body.querySelectorAll('input'))) {
+      if (input.type === 'checkbox' || input.type === 'radio') input.toggleAttribute('checked', input.checked);
+      else if (input.type !== 'file') input.setAttribute('value', input.value);
+    }
+    for (const option of Array.from(body.querySelectorAll('option'))) option.toggleAttribute('selected', option.selected);
+    for (const area of Array.from(body.querySelectorAll('textarea'))) area.textContent = area.value;
+
+    // 5. Nothing that runs or loads may remain.
+    for (const el of Array.from(body.querySelectorAll('script,style,link,noscript,template,iframe,object,embed,base,meta'))) {
+      if (!/^(script|style)$/i.test(el.tagName)) stats.removed++;
+      el.remove();
+    }
+    for (const el of Array.from(body.querySelectorAll('*'))) {
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        if (name.startsWith('on') || name === 'autofocus' || name === 'contenteditable') el.removeAttribute(attr.name);
+        else if (/^(href|src|action|formaction|xlink:href)$/.test(name) && /^\s*javascript:/i.test(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+
+    // 6. The page this lands in has its own stylesheet (Obsidian's theme restyles button, h3, p, pre,
+    //    table...). `all:revert` first in an inline style drops every such rule for the element and
+    //    leaves the browser's defaults, which is what the block had here; its own declarations follow.
+    //    Written as text, last: the CSSOM would re-serialize the attribute and may reorder it.
+    //    SVG and legacy HTML attributes (fill=, width=, bgcolor=) count as page styles too, so
+    //    elements that carry their look that way are left as they are.
+    const LEGACY = ['width', 'height', 'align', 'valign', 'bgcolor', 'border', 'cellpadding', 'cellspacing',
+      'hspace', 'vspace', 'color', 'face', 'size', 'nowrap'];
+    for (const el of Array.from(body.querySelectorAll('*'))) {
+      if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;
+      if (LEGACY.some((name) => el.hasAttribute(name))) { stats.unprotected++; continue; }
+      el.setAttribute('style', 'all:revert;' + (el.getAttribute('style') || ''));
+    }
+    return { html: Array.from(body.children).map((el) => el.outerHTML).join('\n'), stats };
   }
 
   return null;

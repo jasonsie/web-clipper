@@ -13,7 +13,7 @@ depends on it (`web-clipper@web-clipper-marketplace`, `^2.1`). `CLAUDE.md` links
 | `bin/web-clipper` | The command; Claude Code puts `bin/` on the Bash PATH while the plugin is enabled. Runs `clip.py` with the same arguments |
 | `skills/web-clipper/SKILL.md` | How an agent clips: usage, exit codes, the `--html` recourse, prerequisites |
 | `skills/web-clipper/scripts/clip.py` | The clipper (fetch, convert, assets): `VERSION`, exit codes, the `--json` summary |
-| `skills/web-clipper/scripts/inpage.js` | The in-page step Playwright runs before the DOM is serialized |
+| `skills/web-clipper/scripts/inpage.js` | The in-page step Playwright runs before the DOM is serialized; its `snapshot` phase makes a scripted block static for `--widgets` |
 | `skills/web-clipper/templates/row.json` | Default template, from Obsidian Web Clipper's (see `THIRD-PARTY-NOTICES.md`) |
 | `skills/web-clipper/agents/openai.yaml` | Codex display metadata, kept for when Codex is served |
 | `tests/` | Offline unit and contract tests; the end-to-end ones skip without the CLI, Node 21+ or Playwright |
@@ -36,5 +36,6 @@ depends on it (`web-clipper@web-clipper-marketplace`, `^2.1`). `CLAUDE.md` links
 ```bash
 python3 -m unittest discover -s tests -v   # Python 3.9+
 claude plugin validate .
-claude --plugin-dir .                      # a session with this checkout instead of the installed copy
+# By hand, in a terminal: `claude --plugin-dir .` opens a session with this checkout instead of the
+# installed copy. It is not a check: `ai-dotfiles ship-pr` runs every command here unattended.
 ```

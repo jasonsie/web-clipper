@@ -41,6 +41,12 @@ Some pages can't be fetched without a browser session: bot challenges, logins, p
 those, save the page from your own browser and pass the file back with `--html <file>`; the
 skill walks you through it.
 
+A Markdown file with an interactive demo in it, raw HTML plus a `<script>`, shows almost nothing in
+Obsidian, which never runs scripts. `web-clipper --widgets <file.md>` runs each such block once in an
+offline browser and replaces it with the static HTML the script left. Obsidian then shows the demo
+as the web page does, in its first state and not clickable. If one block fails, the file is left
+unchanged.
+
 Settings such as another template or CLI path go in `~/.config/web-clipper/config.json`.
 Before 2.1.0 that file was `~/.config/zkfy/web-clipper.json`; move it if you have one.
 
@@ -83,12 +89,13 @@ Declare the dependency in your `plugin.json`, and allow this marketplace in your
 What stays stable within a major version:
 
 - **Exit codes**: `0` ok, `1` prerequisites or usage, `2` fetch failed or page blocked (rerun with
-  `--html`), `3` output exists (`--force` overwrites), `4` conversion failed, `5` note written
-  but some images stayed remote.
+  `--html`), `3` output exists (`--force` overwrites), `4` conversion failed or a `--widgets`
+  block failed, `5` note written but some images stayed remote.
 - **`--json`**: one JSON line on stdout. A clip has `note`, `url`, `requested_url`, `via`,
   `template`, `title`, `assets`, `assets_dir`, `fetch` and `warnings`; `--localize` has `note`,
   `url`, `via`, `title`, `assets`, `assets_dir`, `changed` and `warnings`. `assets` counts `saved`,
-  `failed`, `graphs` and `svg_blocks`.
+  `failed`, `graphs` and `svg_blocks`. `--widgets` has `note`, `via`, `widgets`, `blocks`,
+  `changed`, `dry_run` and `warnings`; `widgets` counts `found`, `rendered` and `failed`.
 - **`--version`**: prints `web-clipper <version>`.
 
 Call the command, not a path inside the plugin: the installed copy moves with every version.
@@ -110,6 +117,8 @@ in Python in the author's dotfiles (`jasonsie/ai-dotfiles#28`), and moved here i
 with that history.
 
 - **2.2.1**: native Antigravity manifest; per-CLI support table.
+- **2.3.0**: `--widgets` replaces a Markdown file's scripted HTML blocks with static snapshots
+  that Obsidian can show.
 
 ## License
 

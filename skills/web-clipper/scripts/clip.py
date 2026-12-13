@@ -13,6 +13,7 @@ Usage
                       [--assets-dir DIR] [--no-assets] [--keep-html] [--force]
                       [--timeout S] [--wait-for MS] [--user-agent UA] [--min-graph-px N] [--json]
     web-clipper --localize NOTE.md [--vault DIR] [--assets-dir DIR] [--json]
+    web-clipper --widgets FILE.md [--dry-run] [--json]      # scripted HTML blocks -> static snapshots
     web-clipper --adopt RAW.md --to DEST.md [--stem STEM] [--dry-run] [--vault DIR] [--json]
     web-clipper --release RAW.md [--vault DIR] [--json]     # after a good adoption: drop the raw copy
     web-clipper --unadopt RAW.md [--vault DIR] [--json]     # after a bad one: drop the adopted copy
@@ -26,7 +27,8 @@ Limitation and recourse
 
 Exit codes
     0 ok · 1 usage/preflight · 2 fetch failed or blocked (use --html) · 3 output exists
-    4 convert failed · 5 note written but some assets failed (left as remote links)
+    4 convert failed, or with --widgets a block failed and the file is unchanged
+    5 note written but some assets failed (left as remote links)
 """
 from __future__ import annotations
 
@@ -46,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-VERSION = "2.2.1"  # = .claude-plugin/plugin.json; a test keeps them equal
+VERSION = "2.3.0"  # = .claude-plugin/plugin.json; a test keeps them equal
 SKILL_DIR = Path(__file__).resolve().parent.parent
 INPAGE_JS = SKILL_DIR / "scripts" / "inpage.js"
 DEFAULT_TEMPLATE = SKILL_DIR / "templates" / "row.json"
@@ -491,6 +493,129 @@ def find_svg_blocks(md: str) -> list:
     return blocks
 
 
+@dataclass
+class ScriptedBlock:
+    id: str     # the first element's id attribute, else widget-N
+    line: int   # 1-based line of the block's first element
+    start: int
+    end: int
+
+
+HTML_TOKEN_RE = re.compile(r"""<!--.*?-->|<(/?)([A-Za-z][\w:-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>""", re.S)
+RAW_TEXT_TAGS = ("script", "style")
+SCRIPT_OPEN_RE = re.compile(r"<script\b", re.I)
+ID_ATTR_RE = re.compile(r"""\bid\s*=\s*(["'])(.*?)\1""", re.S)
+
+
+def _raw_text_end(md: str, name: str, pos: int) -> Optional[int]:
+    close = re.compile(rf"</{name}\s*>", re.I).search(md, pos)
+    return close.end() if close else None
+
+
+def _element_end(md: str, start: int) -> Optional[tuple]:
+    """(tag name, offset just past the close tag) of the element opening at `start`; None if it never closes."""
+    opening = HTML_TOKEN_RE.match(md, start)
+    if not opening or not opening.group(2) or opening.group(1):
+        return None
+    name = opening.group(2).lower()
+    pos = opening.end()
+    if name in RAW_TEXT_TAGS:
+        end = _raw_text_end(md, name, pos)
+        return (name, end) if end else None
+    depth = 1
+    while depth:
+        token = HTML_TOKEN_RE.search(md, pos)
+        if not token:
+            return None
+        pos = token.end()
+        if not token.group(2):
+            continue  # a comment
+        inner = token.group(2).lower()
+        if inner in RAW_TEXT_TAGS and not token.group(1):
+            # Script and style bodies are not markup: a "</div>" inside a string must not close anything.
+            end = _raw_text_end(md, inner, pos)
+            if end is None:
+                return None
+            pos = end
+        elif inner == name and not token.group(3).rstrip().endswith("/"):
+            depth += -1 if token.group(1) else 1
+    return name, pos
+
+
+def scripted_blocks(md: str) -> list:
+    """Runs of top-level HTML elements, blank lines between them at most, that hold a <script>."""
+    fences = fenced_ranges(md)
+    blocks: list = []
+    run: list = []  # (tag name, start, end) of the elements in the run being read
+
+    def close_run() -> None:
+        if any(name == "script" or SCRIPT_OPEN_RE.search(md, start, end) for name, start, end in run):
+            start = run[0][1]
+            opening = HTML_TOKEN_RE.match(md, start)
+            ident = ID_ATTR_RE.search(opening.group(3)) if opening else None
+            blocks.append(ScriptedBlock(id=ident.group(2) if ident else f"widget-{len(blocks) + 1}",
+                                        line=md.count("\n", 0, start) + 1, start=start, end=run[-1][2]))
+        run.clear()
+
+    pos, size = 0, len(md)
+    while pos < size:
+        eol = md.find("\n", pos)
+        eol = size if eol == -1 else eol
+        if not md[pos:eol].strip():
+            pos = eol + 1  # a blank line keeps the run open
+            continue
+        element = None
+        if md[pos] == "<" and not any(a <= pos < b for a, b in fences):
+            element = _element_end(md, pos)
+        if element:
+            name, end = element
+            rest = md.find("\n", end)
+            rest = size if rest == -1 else rest
+            if not md[end:rest].strip():
+                run.append((name, pos, end))
+                pos = rest + 1
+                continue
+        close_run()
+        pos = eol + 1
+    close_run()
+    return blocks
+
+
+# `all:initial` stops the host page's inherited text styles (Obsidian's theme) at the wrapper; the
+# colour is spelled out because the initial one follows the host's light or dark scheme.
+WIDGET_STYLE = "all:initial;display:block;color:#000;pointer-events:none"
+WIDGET_OPEN_RE = re.compile(r'^<div data-clip-widget="', re.M)
+
+
+def seal_snapshot(snapshot: str, ident: str) -> str:
+    """Wrap a snapshot as one Markdown HTML block.
+
+    A blank line would end the block, so each one is written as a character reference that HTML
+    reads back as the same text. `[[` is written the same way so no wikilink is indexed from it.
+    """
+    lines: list = []
+    pending = 0
+    for line in snapshot.replace("[[", "&#91;[").split("\n"):
+        if not line:
+            pending += 1
+            continue
+        if not line.strip(" \t"):
+            line = ("&#9;" if line[0] == "\t" else "&#32;") + line[1:]
+        lines.append("&#10;" * pending + line)
+        pending = 0
+    ident = ident.replace("&", "&amp;").replace('"', "&quot;")
+    return f'<div data-clip-widget="{ident}" inert style="{WIDGET_STYLE}">\n' + "\n".join(lines) + "\n</div>"
+
+
+def widget_ranges(md: str) -> list:
+    """Each sealed snapshot's range: from its wrapper's first line to the blank line that ends the block."""
+    ranges = []
+    for match in WIDGET_OPEN_RE.finditer(md):
+        end = re.compile(r"\n[ \t]*(?:\n|$)").search(md, match.start())
+        ranges.append((match.start(), end.start() if end else len(md)))
+    return ranges
+
+
 def wikilink(name: str, alt: str) -> str:
     alt = re.sub(r"\s+", " ", alt or "").replace("|", "/").replace("]]", "] ]").strip()
     return f"![[{name}|{alt}]]" if alt else f"![[{name}]]"
@@ -619,7 +744,8 @@ class AssetStore:
 def localize_markdown(md: str, fetched: Fetched, base_url: str, store: AssetStore, ua: str, timeout: int,
                       warnings: list) -> tuple[str, dict]:
     """Replace every image/graph reference in `md` with a local wikilink; returns (markdown, stats)."""
-    fences = fenced_ranges(md)
+    # Inside a sealed snapshot an SVG or data: image is markup Obsidian renders; a wikilink there would not render.
+    fences = fenced_ranges(md) + widget_ranges(md)
     stats = {"saved": 0, "failed": 0, "graphs": 0, "svg_blocks": 0}
     dl_timeout = max(10, min(timeout, 30))
 
@@ -694,7 +820,10 @@ def report(summary: dict, as_json: bool, warnings: list) -> None:
     assets = summary.get("assets") or {}
     log(f"note:   {summary['note']}")
     if summary.get("via"):
-        log(f"via:    {summary['via']}  url: {summary.get('url', '')}")
+        log(f"via:    {summary['via']}" + (f"  url: {summary['url']}" if summary.get("url") else ""))
+    for block in summary.get("blocks") or []:
+        log(f"widget: {block['id']} (line {block['line']}): {block['status']}"
+            + (f" — {block['error']}" if block.get("error") else ""))
     if "renamed" in assets:
         log(f"assets: {assets['renamed']} renamed, {assets['embeds']} links rewritten -> {summary.get('assets_dir')}")
     elif assets:
@@ -804,6 +933,128 @@ def cmd_localize(args: argparse.Namespace, cfg: dict, warnings: list) -> int:
                "assets_dir": str(store.directory), "changed": new_md != md, "warnings": warnings}
     report(summary, args.json, warnings)
     return EXIT_ASSETS if stats.get("failed") else EXIT_OK
+
+
+# ----------------------------------------------------------------------------- widgets
+#
+# A scripted block shows nothing where scripts do not run (Obsidian strips them). --widgets runs each
+# block once in an offline browser and puts the static HTML it leaves, its snapshot, in the block's place.
+
+WIDGET_URL = "https://widget.invalid/"
+WIDGET_VIEWPORT = {"width": 840, "height": 900}
+# Same source, same snapshot: the page's clock starts paused here and is run for exactly the settle
+# time, Math.random is seeded, and CSS transitions and animations are off.
+WIDGET_CLOCK = "2026-01-01T00:00:00Z"
+WIDGET_SETTLE_MS = 1000
+WIDGET_FREEZE_CSS = "*,*::before,*::after{transition:none!important;animation:none!important}"
+SEEDED_RANDOM_JS = """(() => {
+  let state = 0x2F6E2B1;
+  Math.random = () => {
+    state = (state + 0x6D2B79F5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+})()"""
+
+
+def _offline_route(document: str, problems: list):
+    """A route handler that serves `document` at WIDGET_URL and refuses everything else."""
+    # One parameter only: Playwright passes (route, request) to a handler that accepts two.
+    def handle(route) -> None:
+        url = route.request.url
+        if url == WIDGET_URL:
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=document)
+        else:
+            # The block is third-party code: it gets no network, and one that asks is not rendered.
+            problems.append(f"network request blocked: {url[:140]}")
+            route.abort()
+    return handle
+
+
+def render_blocks(sources: list) -> list:
+    """Run each scripted block alone in an offline page; one {"html"} or {"error"} per block, in order."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise ClipError("python playwright is not installed: pip install playwright && playwright install chromium",
+                        EXIT_USAGE) from exc
+    js = INPAGE_JS.read_text(encoding="utf-8")
+    results = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            for source in sources:
+                document = ('<!doctype html><html><head><meta charset="utf-8">'
+                            f'<style id="clip-freeze">{WIDGET_FREEZE_CSS}</style></head>'
+                            f'<body style="margin:0">\n{source}\n</body></html>')
+                problems: list = []
+                context = browser.new_context(viewport=WIDGET_VIEWPORT, locale="en-US", timezone_id="UTC")
+                try:
+                    page = context.new_page()
+                    page.route("**/*", _offline_route(document, problems))
+                    page.on("pageerror", lambda error, problems=problems: problems.append(f"script error: {error}"))
+                    page.add_init_script(SEEDED_RANDOM_JS)
+                    page.clock.install(time=WIDGET_CLOCK)
+                    page.clock.pause_at(WIDGET_CLOCK)
+                    page.goto(WIDGET_URL, wait_until="load", timeout=15000)
+                    page.clock.run_for(WIDGET_SETTLE_MS)
+                    snapshot = page.evaluate(js, {"phase": "snapshot"}) or {}
+                    if snapshot.get("error"):
+                        problems.append(snapshot["error"])
+                    elif not (snapshot.get("html") or "").strip():
+                        problems.append("the block rendered no element")
+                    results.append({"error": "; ".join(problems)} if problems
+                                   else {"html": snapshot["html"], "stats": snapshot.get("stats") or {}})
+                except Exception as exc:  # noqa: BLE001 - a timeout or crash fails this block, not the run
+                    results.append({"error": "; ".join([*problems, str(exc).splitlines()[0][:200]])})
+                finally:
+                    context.close()
+        finally:
+            browser.close()
+    return results
+
+
+def cmd_widgets(args: argparse.Namespace, cfg: dict, warnings: list) -> int:
+    del cfg
+    note_path = Path(args.widgets).expanduser().resolve()
+    if not note_path.is_file():
+        raise ClipError(f"note not found: {note_path}", EXIT_USAGE)
+    md = note_path.read_text(encoding="utf-8")
+    blocks = scripted_blocks(md)
+    results = [{"id": block.id, "line": block.line, "status": "found", "chars": block.end - block.start}
+               for block in blocks]
+    new_md = md
+    if blocks and not args.dry_run:
+        sealed = []
+        for block, result, rendered in zip(blocks, results, render_blocks([md[b.start:b.end] for b in blocks])):
+            if "error" in rendered:
+                result.update(status="failed", error=rendered["error"])
+                continue
+            sealed.append((block, seal_snapshot(rendered["html"], block.id)))
+            result.update(status="rendered", chars=len(sealed[-1][1]))
+            stats = rendered["stats"]
+            if stats.get("rules_dropped"):
+                count = stats["rules_dropped"]
+                warnings.append(f"{block.id}: {count} style rule{'s' if count != 1 else ''} not kept "
+                                "(hover, animation or another screen size)")
+            if stats.get("unprotected"):
+                count = stats["unprotected"]
+                warnings.append(f"{block.id}: {count} element{'s' if count != 1 else ''} styled by HTML attributes "
+                                "can take the host page's theme")
+        # All or nothing: a note with one block rendered and another still scripted is a broken capture.
+        if len(sealed) == len(blocks):
+            for block, snapshot in reversed(sealed):
+                new_md = new_md[:block.start] + snapshot + new_md[block.end:]
+            note_path.write_text(new_md, encoding="utf-8")
+        else:
+            warnings.append(f"{len(blocks) - len(sealed)} of {len(blocks)} blocks failed; the file was not changed")
+    counts = {"found": len(blocks), "rendered": sum(r["status"] == "rendered" for r in results),
+              "failed": sum(r["status"] == "failed" for r in results)}
+    summary = {"note": str(note_path), "via": "widgets", "widgets": counts, "blocks": results,
+               "changed": new_md != md, "dry_run": bool(args.dry_run), "warnings": warnings}
+    report(summary, args.json, warnings)
+    return EXIT_CONVERT if counts["failed"] else EXIT_OK
 
 
 # ----------------------------------------------------------------------------- adopt / release / unadopt
@@ -1033,7 +1284,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--adopt", metavar="NOTE", help="copy a raw clip to --to, its images renamed after the note")
     parser.add_argument("--to", metavar="DEST.md", help="destination note for --adopt (its folder must exist)")
     parser.add_argument("--stem", help="image name prefix for --adopt (default: the destination's stem)")
-    parser.add_argument("--dry-run", action="store_true", help="with --adopt: report the plan, write nothing")
+    parser.add_argument("--widgets", metavar="NOTE",
+                        help="replace each scripted HTML block of a Markdown file with its static snapshot")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --adopt: report the plan, write nothing; with --widgets: list the blocks only")
     parser.add_argument("--release", metavar="NOTE", help="delete an adopted raw clip and its old image folder")
     parser.add_argument("--unadopt", metavar="NOTE", help="delete an adoption's copy, keeping the raw clip")
     parser.add_argument("--timeout", type=int, default=60, help="navigation timeout in seconds (default 60)")
@@ -1058,6 +1312,8 @@ def main(argv: Optional[list] = None) -> int:
             return cmd_unadopt(args, cfg, warnings)
         if args.localize:
             return cmd_localize(args, cfg, warnings)
+        if args.widgets:
+            return cmd_widgets(args, cfg, warnings)
         return cmd_clip(args, cfg, warnings)
     except ClipError as exc:
         log(f"error: {exc}")

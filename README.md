@@ -52,19 +52,19 @@ Before 2.1.0 that file was `~/.config/zkfy/web-clipper.json`; move it if you hav
 
 ## Support
 
-The plugin is listed in [ai-dotfiles](https://github.com/jasonsie/ai-dotfiles)' `config/plugins.json`
-at an exact version, and installed through each CLI's own plugin manager: the Claude and Codex
-marketplaces, a Pi package, and Antigravity's plugin install.
+[agent-setup](https://github.com/jasonsie/agent-setup) installs the plugin at an exact version, through each
+CLI's own plugin manager: the Claude and Codex marketplaces, a Pi package, and Antigravity's plugin install.
 
 | | Claude Code | Codex | Pi | Antigravity |
 |---|---|---|---|---|
 | Skills | `web-clipper` | `web-clipper` | `web-clipper` | `web-clipper` |
-| `web-clipper` command on PATH | Plugin `bin/` is on PATH; ai-dotfiles also links it into `~/.local/bin` | ai-dotfiles links `bin/web-clipper` into `~/.local/bin` | ai-dotfiles links `bin/web-clipper` into `~/.local/bin` | ai-dotfiles links `bin/web-clipper` into `~/.local/bin` |
+| `web-clipper` command on PATH | Plugin `bin/` is on PATH; agent-setup also links it into `~/.local/bin` | agent-setup links `bin/web-clipper` into `~/.local/bin` | agent-setup links `bin/web-clipper` into `~/.local/bin` | agent-setup links `bin/web-clipper` into `~/.local/bin` |
 | Hooks | none shipped | none shipped | none shipped | none shipped |
 | MCP servers | none shipped | none shipped | none shipped | none shipped |
 | Agents | none shipped | none shipped | none shipped | none shipped |
 
-ai-dotfiles links the command from a checkout at the pinned tag, so the shell finds it too.
+The linked command is the installed plugin's own, so your terminal finds it too. Without agent-setup, link
+`bin/web-clipper` from a clone.
 
 ## Call it from another plugin
 

@@ -29,7 +29,7 @@ depends on it (`web-clipper@web-clipper-marketplace`, `^2.1`). `CLAUDE.md` links
   `claude plugin tag --push` (tag `web-clipper--vX.Y.Z`, which dependents' ranges resolve to).
 - User settings live in `~/.config/web-clipper/config.json`; anything the plugin must keep
   between versions goes in `${CLAUDE_PLUGIN_DATA}`, never the plugin folder.
-- Codex, Pi and Antigravity get it through ai-dotfiles' plugin list (README, Support); no per-CLI code lives here.
+- Codex, Pi and Antigravity get it through agent-setup (README, Support); no per-CLI code lives here.
 
 ## Verify
 
@@ -37,5 +37,5 @@ depends on it (`web-clipper@web-clipper-marketplace`, `^2.1`). `CLAUDE.md` links
 python3 -m unittest discover -s tests -v   # Python 3.9+
 claude plugin validate .
 # By hand, in a terminal: `claude --plugin-dir .` opens a session with this checkout instead of the
-# installed copy. It is not a check: `ai-dotfiles ship-pr` runs every command here unattended.
+# installed copy. It is not a check: `agent-flow ship-pr` runs every command here unattended.
 ```

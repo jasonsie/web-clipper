@@ -113,8 +113,8 @@ claude --plugin-dir .                      # a session that uses this checkout i
 ## History
 
 The clipper began in [zkfy](https://github.com/jasonsie/zkfy) as a shell script, was rewritten
-in Python in the author's dotfiles (`jasonsie/ai-dotfiles#28`), and moved here in November 2026
-with that history.
+in Python in the author's dotfiles repo (since deleted), and moved here in November 2026 with
+that history.
 
 - **2.2.1**: native Antigravity manifest; per-CLI support table.
 - **2.3.0**: `--widgets` replaces a Markdown file's scripted HTML blocks with static snapshots
